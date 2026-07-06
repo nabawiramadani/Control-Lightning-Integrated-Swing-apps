@@ -19,6 +19,7 @@ const SWITCH_CODE = process.env.TUYA_SWITCH_CODE || "switch_led";
 const BRIGHTNESS_CODE = process.env.TUYA_BRIGHTNESS_CODE || "bright_value_v2";
 const APP_PASSWORD = process.env.APP_PASSWORD || "";
 const APP_SESSION_SECRET = process.env.APP_SESSION_SECRET || TUYA_CLIENT_SECRET || crypto.randomBytes(32).toString("hex");
+const TUYA_EVENT_SECRET = process.env.TUYA_EVENT_SECRET || "";
 const SESSION_COOKIE = "tuya_light_session";
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -90,6 +91,25 @@ async function handleApi(req, res, url) {
   if (req.method === "POST" && url.pathname === "/api/auth/logout") {
     clearSessionCookie(res);
     sendJson(res, 200, { ok: true });
+    return;
+  }
+
+  if (req.method === "POST" && url.pathname === "/api/device-events/status") {
+    if (!isAuthenticated(req)) {
+      if (!TUYA_EVENT_SECRET) {
+        sendJson(res, 401, { ok: false, error: "TUYA_EVENT_SECRET belum diisi" });
+        return;
+      }
+
+      if (req.headers["x-event-secret"] !== TUYA_EVENT_SECRET) {
+        sendJson(res, 401, { ok: false, error: "Event secret tidak valid" });
+        return;
+      }
+    }
+
+    const body = await readBody(req);
+    const result = await handleDeviceStatusEvent(body);
+    sendJson(res, 200, { ok: true, ...result });
     return;
   }
 
@@ -330,8 +350,6 @@ async function runAutomation() {
     await runDueSchedules(now, hhmm);
     await runBookingTransitions(now);
   }
-
-  await enforceActiveBookings(now);
 }
 
 async function runDueSchedules(now, hhmm) {
@@ -378,27 +396,41 @@ async function runBookingTransitions(now) {
   }
 }
 
-async function enforceActiveBookings(now) {
+async function handleDeviceStatusEvent(event) {
+  const deviceId = String(event.deviceId || event.devId || event.device_id || "");
+  const code = String(event.code || event.dpCode || event.dp_code || SWITCH_CODE);
+  const value = event.value;
+
+  if (!deviceId || !code) {
+    throw new Error("Event perlu deviceId dan code");
+  }
+
+  if (value !== false) {
+    return { action: "ignored", reason: "Status bukan OFF" };
+  }
+
+  const now = event.now ? new Date(event.now) : new Date();
   const currentMinute = dateToDayNumber(formatDate(now)) * 1440 + now.getHours() * 60 + now.getMinutes();
   const bookings = await readBookings();
-  const activeBookings = bookings.filter((booking) => {
+  const activeBooking = bookings.find((booking) => {
     if (!booking.enabled || booking.endedAt) return false;
+    if (booking.deviceId !== deviceId) return false;
+    if ((booking.code || SWITCH_CODE) !== code) return false;
     return bookingStartMinute(booking) <= currentMinute && currentMinute < bookingEndMinute(booking);
   });
 
-  const uniqueTargets = new Map();
-  activeBookings.forEach((booking) => {
-    const code = booking.code || SWITCH_CODE;
-    uniqueTargets.set(`${booking.deviceId}:${code}`, { deviceId: booking.deviceId, code });
-  });
+  if (!activeBooking) {
+    return { action: "ignored", reason: "Tidak ada booking aktif" };
+  }
 
-  await Promise.allSettled([...uniqueTargets.values()].map(async (target) => {
-    const status = await getDeviceStatus(target.deviceId);
-    const isOn = status.find((item) => item.code === target.code)?.value === true;
-    if (!isOn) {
-      await sendTuyaCommands(target.deviceId, [{ code: target.code, value: true }]);
-    }
-  }));
+  const result = await sendTuyaCommands(deviceId, [{ code, value: true }]);
+  return {
+    action: "enforce_on",
+    reason: "Booking masih aktif",
+    bookingId: activeBooking.id,
+    fieldAlias: activeBooking.fieldAlias || "",
+    result
+  };
 }
 
 async function getDeviceStatus(deviceId) {

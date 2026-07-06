@@ -220,6 +220,14 @@ async function toggleLight(deviceId, on, code = state.switchCode) {
     method: "POST",
     body: JSON.stringify({ on, code })
   });
+
+  if (!on) {
+    await api("/api/device-events/status", {
+      method: "POST",
+      body: JSON.stringify({ deviceId, code, value: false })
+    });
+  }
+
   await refreshStatus();
 }
 

@@ -14,8 +14,9 @@ Backend bertugas untuk:
 - Mengirim command ON/OFF dan brightness.
 - Menyimpan jadwal harian di `data/schedules.json`.
 - Menyimpan booking di `data/bookings.json`.
-- Menjalankan scheduler otomatis setiap 5 detik.
-- Menjaga lampu tetap ON selama booking aktif.
+- Menjalankan scheduler lokal untuk start/end booking.
+- Menerima event OFF dari Tuya/device event.
+- Menyalakan lagi lampu jika event OFF terjadi saat booking masih aktif.
 
 ## Menjalankan Server
 
@@ -364,7 +365,9 @@ Scheduler berjalan dengan:
 setInterval(runAutomation, 5_000);
 ```
 
-Setiap 5 detik server mengecek waktu saat ini. Transisi jadwal harian dan start/end booking hanya diproses sekali per menit, tetapi pengecekan booking aktif berjalan setiap 5 detik.
+Setiap 5 detik server mengecek waktu saat ini, tetapi transisi jadwal harian dan start/end booking hanya diproses sekali per menit.
+
+Interval ini tidak dipakai untuk polling status lampu ke Tuya. Status manual OFF diproses lewat endpoint event.
 
 Untuk mencegah command start/end dikirim berkali-kali dalam menit yang sama, backend menyimpan:
 
@@ -394,10 +397,36 @@ Untuk booking:
 - Pada `endDate + endTime`, lampu OFF.
 - Jika command ON berhasil, `startedAt` diisi.
 - Jika command OFF berhasil, `endedAt` diisi.
-- Selama booking aktif, server mengambil status device dari Tuya Cloud setiap 5 detik.
-- Jika status `switch_1` berubah menjadi `false` di tengah booking, server otomatis mengirim ON lagi.
+- Selama booking aktif, jika server menerima event OFF dari Tuya/device event, server otomatis mengirim ON lagi.
 
-Dengan cara ini, booking yang sudah dieksekusi tidak akan mengulang transisi start/end, tetapi lampu tetap dijaga ON selama rentang booking.
+Dengan cara ini, booking yang sudah dieksekusi tidak akan mengulang transisi start/end, tetapi lampu tetap bisa dijaga ON tanpa polling status terus-menerus.
+
+### Event Status Device
+
+Endpoint prototype:
+
+```http
+POST /api/device-events/status
+Content-Type: application/json
+x-event-secret: isi_TUYA_EVENT_SECRET
+```
+
+Body:
+
+```json
+{
+  "deviceId": "tuya_device_id",
+  "code": "switch_1",
+  "value": false
+}
+```
+
+Jika `value` adalah `false`, backend akan:
+
+1. Resolve `deviceId + code` ke lapang.
+2. Cek apakah lapang sedang dalam masa booking.
+3. Jika booking masih aktif, kirim command ON ke Tuya.
+4. Jika tidak ada booking aktif, biarkan OFF.
 
 ## Tuya Cloud Signing
 

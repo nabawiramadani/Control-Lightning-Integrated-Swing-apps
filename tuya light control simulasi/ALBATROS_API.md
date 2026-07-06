@@ -12,8 +12,8 @@ Perilaku utama:
 
 - Saat booking mulai, lampu lapang otomatis ON.
 - Saat booking selesai, lampu lapang otomatis OFF.
-- Selama booking masih aktif, backend cek status lampu setiap 5 detik.
-- Jika ada user mematikan saklar manual di tengah booking, backend otomatis menyalakan lampu lagi.
+- Jika ada user mematikan saklar manual di tengah booking, Tuya mengirim event OFF ke backend.
+- Backend cek apakah booking masih aktif. Jika masih aktif, backend otomatis menyalakan lampu lagi.
 - Swing app dan sistem booking cukup memakai `venueCode` + `fieldCode`, bukan device ID Tuya.
 - Field canonical memakai konsep `lapang_1`, `lapang_2`, dan seterusnya.
 
@@ -63,6 +63,7 @@ Swing App / Booking System
 Backend AWS
         |
         | Tuya OpenAPI + HMAC signing
+        | Tuya Message/Event status OFF
         v
 Tuya Cloud
         |
@@ -441,7 +442,7 @@ Response:
 
 Catatan:
 
-- Jika ada booking aktif untuk lapang tersebut, lalu user mematikan manual, scheduler akan menyalakan lagi maksimal sekitar 5 detik kemudian.
+- Jika ada booking aktif untuk lapang tersebut, lalu user mematikan manual, backend akan menyalakan lagi setelah menerima event OFF dari Tuya.
 
 ### 4. Buat Booking Lapang
 
@@ -600,44 +601,66 @@ booking albatros_lapang_1 selesai 20:00
 backend kirim OFF ke Tuya device + switch_1
 ```
 
-### Enforce ON Selama Booking Aktif
+### Enforce ON Berbasis Event Saat Booking Aktif
 
 Ini requirement penting.
 
-Selama booking aktif:
+Backend tidak perlu polling status lampu setiap 5 detik. Gunakan event perubahan status dari Tuya.
+
+Selama booking aktif, flow yang disarankan:
 
 ```text
-setiap 5 detik:
-  ambil semua booking aktif
-  untuk tiap booking aktif:
-    cek status lampu ke Tuya
-    jika status OFF:
-      kirim command ON lagi
+Tuya kirim event:
+  device_id = xxx
+  dp_code = switch_1
+  value = false
+
+Backend:
+  resolve device_id + dp_code -> venue + lapang
+  cek apakah booking lapang masih aktif
+  jika booking aktif:
+    kirim command ON lagi
+  jika tidak aktif:
+    biarkan OFF
 ```
 
 Pseudocode:
 
 ```js
-setInterval(async () => {
-  const activeBookings = await getActiveBookings(now);
+async function handleTuyaStatusEvent(event) {
+  if (event.value !== false) return;
 
-  for (const booking of activeBookings) {
-    const field = findFieldByAlias(booking.fieldAlias);
-    const status = await tuya.getDeviceStatus(field.tuyaDeviceId);
-    const isOn = status[field.tuyaCode] === true;
+  const field = findFieldByDeviceAndCode(event.deviceId, event.code);
+  const activeBooking = await findActiveBooking(field.id, new Date());
 
-    if (!isOn) {
-      await tuya.sendCommand(field.tuyaDeviceId, field.tuyaCode, true);
-    }
+  if (activeBooking) {
+    await tuya.sendCommand(event.deviceId, event.code, true);
   }
-}, 5000);
+}
 ```
 
 Dengan logic ini:
 
 - Jika user mematikan saklar manual saat booking aktif, lampu akan menyala lagi.
-- Koreksi terjadi maksimal sekitar 5 detik setelah status terbaca OFF.
+- Tidak perlu polling status tiap 5 detik, sehingga API call lebih hemat.
+- Waktu koreksi mengikuti latency event Tuya dan command ON backend.
 - Setelah booking selesai, backend tidak lagi enforce ON dan akan mengirim OFF.
+
+Endpoint prototype untuk simulasi event:
+
+```http
+POST /api/device-events/status
+Content-Type: application/json
+x-event-secret: isi_TUYA_EVENT_SECRET
+```
+
+```json
+{
+  "deviceId": "tuya_device_id",
+  "code": "switch_1",
+  "value": false
+}
+```
 
 ## Data Model Rekomendasi
 
@@ -780,7 +803,8 @@ Contoh status HTTP:
 - [ ] Implement validasi booking bentrok per `fieldAlias`.
 - [ ] Implement start booking -> ON.
 - [ ] Implement end booking -> OFF.
-- [ ] Implement enforce ON setiap 5 detik selama booking aktif.
+- [ ] Implement event status OFF dari Tuya.
+- [ ] Jika event OFF masuk saat booking aktif, kirim command ON lagi.
 - [ ] Jangan expose device ID Tuya ke Swing app.
 - [ ] Jangan expose Tuya secret ke Swing app.
 - [ ] Tambahkan logging untuk command ON/OFF dan kegagalan Tuya.

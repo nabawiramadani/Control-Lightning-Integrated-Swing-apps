@@ -39,8 +39,8 @@ Lampu Lapang per Venue
 2. Swing Apps mengirim booking ke Backend AWS memakai `venueCode` dan `fieldCode`, contoh `albatros` + `lapang_1`.
 3. Backend AWS menyimpan booking dan mapping internal ke Tuya device/code.
 4. Saat booking mulai, backend mengirim command ON ke Tuya.
-5. Selama booking aktif, backend cek status lampu setiap 5 detik.
-6. Jika lampu dimatikan manual saat booking masih berjalan, backend otomatis menyalakan lagi.
+5. Jika saklar dimatikan manual saat booking aktif, backend menerima event OFF dari Tuya.
+6. Backend cek apakah booking masih aktif. Jika masih aktif, backend otomatis menyalakan lampu lagi.
 7. Saat booking selesai, backend mengirim command OFF.
 
 ## Konsep Scalable
