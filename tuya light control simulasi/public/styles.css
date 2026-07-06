@@ -92,6 +92,12 @@ h2 {
   color: var(--red);
 }
 
+.status-pill.alert {
+  border-color: #f1c5c5;
+  background: #fff7f7;
+  color: var(--red);
+}
+
 .layout {
   display: grid;
   grid-template-columns: 1fr 380px;
@@ -112,6 +118,18 @@ h2 {
 
 .schedule-panel {
   padding: 18px;
+}
+
+.event-panel {
+  display: grid;
+  gap: 12px;
+  padding: 18px;
+}
+
+.event-panel p {
+  margin-top: 5px;
+  color: var(--muted);
+  font-size: 13px;
 }
 
 .side-stack {
@@ -368,6 +386,33 @@ input[type="time"] {
   display: grid;
   gap: 10px;
   margin-top: 16px;
+}
+
+.event-list {
+  display: grid;
+  gap: 8px;
+}
+
+.event-item {
+  border: 1px solid var(--line);
+  border-radius: 8px;
+  background: #fbfcfe;
+  padding: 11px;
+}
+
+.event-item.critical {
+  border-color: #f1c5c5;
+  background: #fff7f7;
+}
+
+.event-item strong,
+.event-item small {
+  display: block;
+}
+
+.event-item small {
+  margin-top: 3px;
+  color: var(--muted);
 }
 
 .schedule-item {

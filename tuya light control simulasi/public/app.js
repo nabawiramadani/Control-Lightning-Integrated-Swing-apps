@@ -4,6 +4,8 @@ const state = {
   devices: [],
   schedules: [],
   bookings: [],
+  events: [],
+  seenEventIds: new Set(),
   switchCode: "switch_led",
   brightnessCode: "bright_value_v2",
   supportsBrightness: false
@@ -20,6 +22,7 @@ const bookingForm = document.querySelector("#bookingForm");
 const bookingDevice = document.querySelector("#bookingDevice");
 const bookingList = document.querySelector("#bookingList");
 const logoutBtn = document.querySelector("#logoutBtn");
+const eventList = document.querySelector("#eventList");
 
 refreshBtn.addEventListener("click", refreshStatus);
 scheduleForm.addEventListener("submit", addSchedule);
@@ -32,7 +35,8 @@ async function boot() {
   renderDays();
   setDefaultBookingDate();
   await loadConfig();
-  await Promise.all([refreshStatus(), loadSchedules(), loadBookings()]);
+  await Promise.all([refreshStatus(), loadSchedules(), loadBookings(), loadDeviceEvents(false)]);
+  setInterval(() => loadDeviceEvents(true).catch(() => {}), 4_000);
 }
 
 async function loadConfig() {
@@ -68,6 +72,24 @@ async function loadBookings() {
   const data = await api("/api/bookings");
   state.bookings = data.bookings || [];
   renderBookings();
+}
+
+async function loadDeviceEvents(showNew = true) {
+  const data = await api("/api/device-events");
+  const events = data.events || [];
+  const newEvents = events.filter((item) => !state.seenEventIds.has(item.id));
+  state.events = events;
+  events.forEach((item) => state.seenEventIds.add(item.id));
+  renderDeviceEvents();
+
+  if (showNew && newEvents.length) {
+    const latest = newEvents[0];
+    if (latest.action === "enforce_on") {
+      flashCloudStatus("Lampu fisik OFF, otomatis ON");
+    } else if (latest.action === "manual_off") {
+      flashCloudStatus("Lampu fisik OFF");
+    }
+  }
 }
 
 function renderDevices(error) {
@@ -176,6 +198,32 @@ function renderBookings() {
   }).join("");
 }
 
+function renderDeviceEvents() {
+  if (!state.events.length) {
+    eventList.innerHTML = `<div class="empty">Belum ada event.</div>`;
+    return;
+  }
+
+  eventList.innerHTML = state.events.slice(0, 6).map((event) => {
+    const isEnforced = event.action === "enforce_on";
+    const title = isEnforced
+      ? "Lampu fisik dimatikan, otomatis ON lagi"
+      : "Lampu fisik dimatikan";
+    const field = event.fieldName || event.fieldAlias || `${event.deviceId} ${event.code}`;
+    const detail = isEnforced ? "Booking masih aktif" : (event.reason || "Tidak ada booking aktif");
+
+    return `
+      <div class="event-item ${isEnforced ? "critical" : ""}">
+        <div>
+          <strong>${escapeHtml(title)}</strong>
+          <small>${escapeHtml(field)} - ${escapeHtml(detail)}</small>
+          <small>${formatEventTime(event.createdAt)}</small>
+        </div>
+      </div>
+    `;
+  }).join("");
+}
+
 async function addSchedule(event) {
   event.preventDefault();
   const form = new FormData(scheduleForm);
@@ -226,6 +274,7 @@ async function toggleLight(deviceId, on, code = state.switchCode) {
       method: "POST",
       body: JSON.stringify({ deviceId, code, value: false })
     });
+    await loadDeviceEvents(true);
   }
 
   await refreshStatus();
@@ -270,6 +319,29 @@ function selectedLight(select) {
 function findLight(deviceId, code = state.switchCode) {
   return state.lights.find((item) => item.id === deviceId && (item.code || state.switchCode) === (code || state.switchCode))
     || state.lights.find((item) => item.id === deviceId);
+}
+
+function flashCloudStatus(message) {
+  const originalText = cloudStatus.textContent;
+  const originalClass = cloudStatus.className;
+  cloudStatus.textContent = message;
+  cloudStatus.className = "status-pill alert";
+  setTimeout(() => {
+    cloudStatus.textContent = originalText;
+    cloudStatus.className = originalClass;
+  }, 3500);
+}
+
+function formatEventTime(value) {
+  if (!value) return "";
+  const date = new Date(value);
+  return date.toLocaleString("id-ID", {
+    day: "2-digit",
+    month: "short",
+    hour: "2-digit",
+    minute: "2-digit",
+    second: "2-digit"
+  });
 }
 
 async function api(path, options = {}) {

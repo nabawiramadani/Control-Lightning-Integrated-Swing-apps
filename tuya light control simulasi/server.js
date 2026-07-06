@@ -25,6 +25,7 @@ const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 let tokenCache = { accessToken: "", expireAt: 0 };
 let lastAutomationMinute = "";
+let deviceEventLog = [];
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -115,6 +116,11 @@ async function handleApi(req, res, url) {
 
   if (!isAuthenticated(req)) {
     sendJson(res, 401, { ok: false, error: "Login diperlukan" });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/device-events") {
+    sendJson(res, 200, { ok: true, events: deviceEventLog.slice(0, 30) });
     return;
   }
 
@@ -405,8 +411,20 @@ async function handleDeviceStatusEvent(event) {
     throw new Error("Event perlu deviceId dan code");
   }
 
+  const field = await findFieldByDeviceAndCode(deviceId, code).catch(() => null);
+
   if (value !== false) {
-    return { action: "ignored", reason: "Status bukan OFF" };
+    const ignored = {
+      action: "ignored",
+      reason: "Status bukan OFF",
+      deviceId,
+      code,
+      value,
+      fieldAlias: field?.alias || "",
+      fieldName: field?.name || ""
+    };
+    addDeviceEventLog(ignored);
+    return ignored;
   }
 
   const now = event.now ? new Date(event.now) : new Date();
@@ -420,17 +438,42 @@ async function handleDeviceStatusEvent(event) {
   });
 
   if (!activeBooking) {
-    return { action: "ignored", reason: "Tidak ada booking aktif" };
+    const ignored = {
+      action: "manual_off",
+      reason: "Tidak ada booking aktif",
+      deviceId,
+      code,
+      value,
+      fieldAlias: field?.alias || "",
+      fieldName: field?.name || ""
+    };
+    addDeviceEventLog(ignored);
+    return ignored;
   }
 
   const result = await sendTuyaCommands(deviceId, [{ code, value: true }]);
-  return {
+  const enforced = {
     action: "enforce_on",
     reason: "Booking masih aktif",
     bookingId: activeBooking.id,
     fieldAlias: activeBooking.fieldAlias || "",
+    fieldName: field?.name || "",
+    deviceId,
+    code,
+    value,
     result
   };
+  addDeviceEventLog(enforced);
+  return enforced;
+}
+
+function addDeviceEventLog(event) {
+  deviceEventLog.unshift({
+    id: crypto.randomUUID(),
+    createdAt: new Date().toISOString(),
+    ...event
+  });
+  deviceEventLog = deviceEventLog.slice(0, 30);
 }
 
 async function getDeviceStatus(deviceId) {
@@ -564,6 +607,11 @@ async function findFieldByAlias(alias) {
     throw new Error(`Field alias tidak ditemukan: ${alias}`);
   }
   return field;
+}
+
+async function findFieldByDeviceAndCode(deviceId, code) {
+  const fields = await readLights();
+  return fields.find((item) => item.id === deviceId && (item.code || SWITCH_CODE) === code);
 }
 
 function publicField(field, status = []) {
