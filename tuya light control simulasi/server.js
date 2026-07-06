@@ -109,8 +109,22 @@ async function handleApi(req, res, url) {
     }
 
     const body = await readBody(req);
-    const result = await handleDeviceStatusEvent(body);
-    sendJson(res, 200, { ok: true, ...result });
+    const events = normalizeDeviceStatusEvents(body);
+    if (!events.length) {
+      sendJson(res, 200, {
+        ok: true,
+        action: "ignored",
+        reason: "Payload event tidak berisi perubahan status switch"
+      });
+      return;
+    }
+
+    const results = [];
+    for (const event of events) {
+      results.push(await handleDeviceStatusEvent(event));
+    }
+
+    sendJson(res, 200, { ok: true, results, ...results[results.length - 1] });
     return;
   }
 
@@ -478,6 +492,66 @@ async function handleDeviceStatusEvent(event) {
   };
   addDeviceEventLog(enforced);
   return enforced;
+}
+
+function normalizeDeviceStatusEvents(payload) {
+  const items = Array.isArray(payload) ? payload : [payload];
+  return items.flatMap((item) => normalizeDeviceStatusEventItem(item)).filter(Boolean);
+}
+
+function normalizeDeviceStatusEventItem(item) {
+  if (!item || typeof item !== "object") return [];
+
+  const data = parseEventData(item.data) || parseEventData(item.bizData) || item;
+  const deviceId = pickString(data.deviceId, data.devId, data.device_id, data.dev_id, item.deviceId, item.devId, item.device_id);
+  const statusItems = Array.isArray(data.status)
+    ? data.status
+    : Array.isArray(data.statuses)
+      ? data.statuses
+      : Array.isArray(data.result)
+        ? data.result
+        : null;
+
+  if (statusItems) {
+    return statusItems.map((status) => ({
+      deviceId: pickString(status.deviceId, status.devId, status.device_id, deviceId),
+      code: pickString(status.code, status.dpCode, status.dp_code, status.dpId, status.dp_id),
+      value: normalizeSwitchValue(status.value),
+      now: data.now || data.eventTime || data.time || item.eventTime || item.time
+    })).filter((event) => event.deviceId && event.code);
+  }
+
+  const direct = {
+    deviceId,
+    code: pickString(data.code, data.dpCode, data.dp_code, data.dpId, data.dp_id, item.code, item.dpCode, item.dp_code),
+    value: normalizeSwitchValue(data.value ?? item.value),
+    now: data.now || data.eventTime || data.time || item.eventTime || item.time
+  };
+
+  return direct.deviceId && direct.code ? [direct] : [];
+}
+
+function parseEventData(value) {
+  if (!value) return null;
+  if (typeof value === "object") return value;
+  if (typeof value !== "string") return null;
+
+  try {
+    return JSON.parse(value);
+  } catch {
+    return null;
+  }
+}
+
+function pickString(...values) {
+  const value = values.find((item) => item !== undefined && item !== null && String(item).trim());
+  return value === undefined ? "" : String(value);
+}
+
+function normalizeSwitchValue(value) {
+  if (value === "false") return false;
+  if (value === "true") return true;
+  return value;
 }
 
 function sleep(ms) {

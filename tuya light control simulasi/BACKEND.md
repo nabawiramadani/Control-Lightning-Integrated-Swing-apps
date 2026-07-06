@@ -421,6 +421,25 @@ Body:
 }
 ```
 
+Endpoint juga menerima variasi payload event Tuya yang umum, misalnya:
+
+```json
+{
+  "devId": "tuya_device_id",
+  "status": [
+    { "code": "switch_1", "value": false }
+  ]
+}
+```
+
+Atau payload yang membungkus data sebagai string JSON:
+
+```json
+{
+  "bizData": "{\"devId\":\"tuya_device_id\",\"status\":[{\"code\":\"switch_1\",\"value\":false}]}"
+}
+```
+
 Jika `value` adalah `false`, backend akan:
 
 1. Resolve `deviceId + code` ke lapang.

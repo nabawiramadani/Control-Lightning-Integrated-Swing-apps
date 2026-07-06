@@ -662,6 +662,8 @@ x-event-secret: isi_TUYA_EVENT_SECRET
 }
 ```
 
+Endpoint juga menerima payload Tuya seperti `devId + status[]` atau `bizData` string JSON. Yang penting backend bisa membaca ID device, code gang saklar seperti `switch_1`, dan nilai `false` saat saklar fisik dimatikan.
+
 ## Data Model Rekomendasi
 
 ### Field
