@@ -428,18 +428,6 @@ Jika `value` adalah `false`, backend akan:
 3. Jika booking masih aktif, kirim command ON ke Tuya.
 4. Jika tidak ada booking aktif, biarkan OFF.
 
-### Fallback Watchdog Untuk Demo Lokal
-
-Jika event Tuya belum dikirim ke backend, saklar fisik OFF tidak akan diketahui server. Untuk demo lokal, aktifkan:
-
-```env
-ACTIVE_BOOKING_WATCHDOG_SECONDS=5
-```
-
-Dengan mode ini, server hanya mengecek device yang sedang punya booking aktif. Jika status OFF saat booking masih aktif, server menunggu sekitar 3 detik lalu mengirim command ON lagi.
-
-Untuk production hemat quota, gunakan event Tuya sebagai mode utama dan set nilai ini ke `0`.
-
 ## Tuya Cloud Signing
 
 Backend membuat signature Tuya dengan HMAC-SHA256.

@@ -646,8 +646,6 @@ Dengan logic ini:
 - Waktu koreksi mengikuti latency event Tuya dan command ON backend.
 - Setelah booking selesai, backend tidak lagi enforce ON dan akan mengirim OFF.
 
-Untuk demo lokal jika event Tuya belum tersambung, backend prototype bisa memakai `ACTIVE_BOOKING_WATCHDOG_SECONDS=5`. Mode ini hanya mengecek device yang sedang punya booking aktif, lalu menyalakan ulang saklar jika statusnya OFF saat booking masih berjalan.
-
 Endpoint prototype untuk simulasi event:
 
 ```http

@@ -60,4 +60,3 @@ Jika satu gedung punya 6 lapang, biasanya butuh 3 device Bardi 2 Gang.
 - Kalau brightness tidak jalan, coba ganti `TUYA_BRIGHTNESS_CODE` ke `bright_value`.
 - Jadwal dan booking berjalan selama server Node ini hidup.
 - Selama booking aktif, server dapat menerima event OFF dari Tuya. Jika saklar dimatikan manual dan booking belum selesai, server menyalakan lampu lagi tanpa polling 5 detik.
-- Untuk demo lokal ketika event Tuya belum tersambung ke backend, aktifkan `ACTIVE_BOOKING_WATCHDOG_SECONDS=5` agar server cek hanya booking aktif.
