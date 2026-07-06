@@ -6,6 +6,9 @@
   "scripts": {
     "start": "node server.js"
   },
+  "dependencies": {
+    "tuya-pulsar": "0.0.3"
+  },
   "engines": {
     "node": ">=18"
   }

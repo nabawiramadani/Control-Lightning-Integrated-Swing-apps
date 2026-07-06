@@ -2,10 +2,12 @@ import crypto from "node:crypto";
 import fs from "node:fs/promises";
 import { existsSync, readFileSync } from "node:fs";
 import http from "node:http";
+import { createRequire } from "node:module";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const require = createRequire(import.meta.url);
 loadDotEnv(path.join(__dirname, ".env"));
 
 const PORT = Number(process.env.PORT || 4177);
@@ -20,12 +22,25 @@ const BRIGHTNESS_CODE = process.env.TUYA_BRIGHTNESS_CODE || "bright_value_v2";
 const APP_PASSWORD = process.env.APP_PASSWORD || "";
 const APP_SESSION_SECRET = process.env.APP_SESSION_SECRET || TUYA_CLIENT_SECRET || crypto.randomBytes(32).toString("hex");
 const TUYA_EVENT_SECRET = process.env.TUYA_EVENT_SECRET || "";
+const TUYA_MQ_ENABLED = process.env.TUYA_MQ_ENABLED === "true";
+const TUYA_MQ_ACCESS_ID = process.env.TUYA_MQ_ACCESS_ID || TUYA_CLIENT_ID;
+const TUYA_MQ_ACCESS_SECRET = process.env.TUYA_MQ_ACCESS_SECRET || TUYA_CLIENT_SECRET;
+const TUYA_MQ_URL = process.env.TUYA_MQ_URL || "wss://mqe-sg.iotbing.com:8285/";
+const TUYA_MQ_ENV = (process.env.TUYA_MQ_ENV || "test").toLowerCase();
 const SESSION_COOKIE = "tuya_light_session";
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
 let tokenCache = { accessToken: "", expireAt: 0 };
 let lastAutomationMinute = "";
 let deviceEventLog = [];
+let mqStatus = {
+  enabled: TUYA_MQ_ENABLED,
+  connected: false,
+  env: TUYA_MQ_ENV,
+  url: TUYA_MQ_URL,
+  lastMessageAt: "",
+  lastError: ""
+};
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -55,6 +70,8 @@ const server = http.createServer(async (req, res) => {
 server.listen(PORT, () => {
   console.log(`Tuya Light Control running at http://localhost:${PORT}`);
 });
+
+startTuyaMessageQueue();
 
 setInterval(() => {
   runAutomation().catch((error) => {
@@ -109,22 +126,12 @@ async function handleApi(req, res, url) {
     }
 
     const body = await readBody(req);
-    const events = normalizeDeviceStatusEvents(body);
-    if (!events.length) {
-      sendJson(res, 200, {
-        ok: true,
-        action: "ignored",
-        reason: "Payload event tidak berisi perubahan status switch"
-      });
-      return;
-    }
-
-    const results = [];
-    for (const event of events) {
-      results.push(await handleDeviceStatusEvent(event));
-    }
-
-    sendJson(res, 200, { ok: true, results, ...results[results.length - 1] });
+    const results = await handleIncomingDeviceStatusPayload(body);
+    sendJson(res, 200, {
+      ok: true,
+      results,
+      ...(results[results.length - 1] || { action: "ignored", reason: "Payload event tidak berisi perubahan status switch" })
+    });
     return;
   }
 
@@ -135,6 +142,11 @@ async function handleApi(req, res, url) {
 
   if (req.method === "GET" && url.pathname === "/api/device-events") {
     sendJson(res, 200, { ok: true, events: deviceEventLog.slice(0, 30) });
+    return;
+  }
+
+  if (req.method === "GET" && url.pathname === "/api/mq/status") {
+    sendJson(res, 200, { ok: true, mq: publicMqStatus() });
     return;
   }
 
@@ -416,6 +428,109 @@ async function runBookingTransitions(now) {
   }
 }
 
+function startTuyaMessageQueue() {
+  if (!TUYA_MQ_ENABLED) return;
+
+  if (!TUYA_MQ_ACCESS_ID || !TUYA_MQ_ACCESS_SECRET) {
+    mqStatus.lastError = "TUYA_MQ_ACCESS_ID/TUYA_MQ_ACCESS_SECRET belum diisi";
+    console.warn("Tuya MQ disabled:", mqStatus.lastError);
+    return;
+  }
+
+  let TuyaWebsocket;
+  try {
+    TuyaWebsocket = require("tuya-pulsar").default;
+  } catch (error) {
+    mqStatus.lastError = `Package tuya-pulsar belum terpasang: ${error.message}`;
+    console.warn("Tuya MQ disabled:", mqStatus.lastError);
+    return;
+  }
+
+  const env = TUYA_MQ_ENV === "prod" ? TuyaWebsocket.env.PROD : TuyaWebsocket.env.TEST;
+  const client = new TuyaWebsocket({
+    accessId: TUYA_MQ_ACCESS_ID,
+    accessKey: TUYA_MQ_ACCESS_SECRET,
+    url: TUYA_MQ_URL,
+    env,
+    maxRetryTimes: 100,
+    retryTimeout: 2_000,
+    logger: (level, ...args) => {
+      if (level === "ERROR") {
+        console.error("Tuya MQ:", args.map((item) => typeof item === "string" ? item : JSON.stringify(item)).join(" "));
+      }
+    }
+  });
+
+  client.open(() => {
+    mqStatus.connected = true;
+    mqStatus.lastError = "";
+    console.log(`Tuya MQ connected (${TUYA_MQ_ENV})`);
+  });
+
+  client.reconnect(() => {
+    mqStatus.connected = true;
+    mqStatus.lastError = "";
+    console.log(`Tuya MQ reconnected (${TUYA_MQ_ENV})`);
+  });
+
+  client.close(() => {
+    mqStatus.connected = false;
+  });
+
+  client.error((_ws, error) => {
+    mqStatus.connected = false;
+    mqStatus.lastError = error?.message || String(error);
+    console.error("Tuya MQ error:", mqStatus.lastError);
+  });
+
+  client.message(async (_ws, message) => {
+    mqStatus.lastMessageAt = new Date().toISOString();
+    try {
+      await handleTuyaMqMessage(message);
+      if (message?.messageId) client.ackMessage(message.messageId);
+    } catch (error) {
+      mqStatus.lastError = error.message;
+      console.error("Tuya MQ message error:", error.message);
+    }
+  });
+
+  client.start();
+}
+
+async function handleTuyaMqMessage(message) {
+  const candidates = [
+    message?.payload?.data,
+    message?.payload,
+    message?.data,
+    message
+  ].filter(Boolean);
+
+  let results = [];
+  for (const candidate of candidates) {
+    results = await handleIncomingDeviceStatusPayload(candidate);
+    if (results.length) break;
+  }
+
+  if (!results.length) {
+    addDeviceEventLog({
+      action: "ignored",
+      reason: "MQ message bukan status switch",
+      deviceId: "",
+      code: "",
+      value: ""
+    });
+  }
+}
+
+async function handleIncomingDeviceStatusPayload(payload) {
+  const events = normalizeDeviceStatusEvents(payload);
+  const results = [];
+  for (const event of events) {
+    results.push(await handleDeviceStatusEvent(event));
+  }
+  return results;
+}
+
 async function handleDeviceStatusEvent(event) {
   const deviceId = String(event.deviceId || event.devId || event.device_id || "");
   const code = String(event.code || event.dpCode || event.dp_code || SWITCH_CODE);
@@ -515,7 +630,7 @@ function normalizeDeviceStatusEventItem(item) {
   if (statusItems) {
     return statusItems.map((status) => ({
       deviceId: pickString(status.deviceId, status.devId, status.device_id, deviceId),
-      code: pickString(status.code, status.dpCode, status.dp_code, status.dpId, status.dp_id),
+      code: normalizeStatusCode(pickString(status.code, status.dpCode, status.dp_code, status.dpId, status.dp_id)),
       value: normalizeSwitchValue(status.value),
       now: data.now || data.eventTime || data.time || item.eventTime || item.time
     })).filter((event) => event.deviceId && event.code);
@@ -523,7 +638,7 @@ function normalizeDeviceStatusEventItem(item) {
 
   const direct = {
     deviceId,
-    code: pickString(data.code, data.dpCode, data.dp_code, data.dpId, data.dp_id, item.code, item.dpCode, item.dp_code),
+    code: normalizeStatusCode(pickString(data.code, data.dpCode, data.dp_code, data.dpId, data.dp_id, item.code, item.dpCode, item.dp_code)),
     value: normalizeSwitchValue(data.value ?? item.value),
     now: data.now || data.eventTime || data.time || item.eventTime || item.time
   };
@@ -548,6 +663,11 @@ function pickString(...values) {
   return value === undefined ? "" : String(value);
 }
 
+function normalizeStatusCode(code) {
+  if (/^\d+$/.test(code)) return `switch_${code}`;
+  return code;
+}
+
 function normalizeSwitchValue(value) {
   if (value === "false") return false;
   if (value === "true") return true;
@@ -565,6 +685,17 @@ function addDeviceEventLog(event) {
     ...event
   });
   deviceEventLog = deviceEventLog.slice(0, 30);
+}
+
+function publicMqStatus() {
+  return {
+    enabled: mqStatus.enabled,
+    connected: mqStatus.connected,
+    env: mqStatus.env,
+    url: mqStatus.url.replace(/^wss:\/\/([^/:]+).*$/, "wss://$1/..."),
+    lastMessageAt: mqStatus.lastMessageAt,
+    lastError: mqStatus.lastError
+  };
 }
 
 async function getDeviceStatus(deviceId) {
