@@ -20,6 +20,7 @@ const BRIGHTNESS_CODE = process.env.TUYA_BRIGHTNESS_CODE || "bright_value_v2";
 const APP_PASSWORD = process.env.APP_PASSWORD || "";
 const APP_SESSION_SECRET = process.env.APP_SESSION_SECRET || TUYA_CLIENT_SECRET || crypto.randomBytes(32).toString("hex");
 const TUYA_EVENT_SECRET = process.env.TUYA_EVENT_SECRET || "";
+const ACTIVE_BOOKING_WATCHDOG_SECONDS = Math.max(0, Number(process.env.ACTIVE_BOOKING_WATCHDOG_SECONDS || 0));
 const SESSION_COOKIE = "tuya_light_session";
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -61,6 +62,14 @@ setInterval(() => {
     console.error("Automation error:", error.message);
   });
 }, 5_000);
+
+if (ACTIVE_BOOKING_WATCHDOG_SECONDS > 0) {
+  setInterval(() => {
+    runActiveBookingWatchdog().catch((error) => {
+      console.error("Active booking watchdog error:", error.message);
+    });
+  }, ACTIVE_BOOKING_WATCHDOG_SECONDS * 1_000);
+}
 
 async function handleApi(req, res, url) {
   if (req.method === "GET" && url.pathname === "/api/auth/status") {
@@ -400,6 +409,55 @@ async function runBookingTransitions(now) {
   if (changed) {
     await writeBookings(bookings);
   }
+}
+
+async function runActiveBookingWatchdog() {
+  const now = new Date();
+  const currentMinute = dateToDayNumber(formatDate(now)) * 1440 + now.getHours() * 60 + now.getMinutes();
+  const bookings = await readBookings();
+  const activeBookings = bookings.filter((booking) => {
+    if (!booking.enabled || booking.endedAt) return false;
+    return bookingStartMinute(booking) <= currentMinute && currentMinute < bookingEndMinute(booking);
+  });
+
+  const targets = new Map();
+  activeBookings.forEach((booking) => {
+    const code = booking.code || SWITCH_CODE;
+    targets.set(`${booking.deviceId}:${code}`, { booking, deviceId: booking.deviceId, code });
+  });
+
+  await Promise.allSettled([...targets.values()].map(async (target) => {
+    const status = await getDeviceStatus(target.deviceId);
+    const isOn = status.find((item) => item.code === target.code)?.value === true;
+    if (isOn) return;
+
+    const field = await findFieldByDeviceAndCode(target.deviceId, target.code).catch(() => null);
+    const detected = {
+      action: "physical_switch_off_booking",
+      reason: `Watchdog mendeteksi OFF, lampu akan ON lagi dalam 3 detik`,
+      bookingId: target.booking.id,
+      fieldAlias: target.booking.fieldAlias || field?.alias || "",
+      fieldName: field?.name || "",
+      deviceId: target.deviceId,
+      code: target.code,
+      value: false
+    };
+    addDeviceEventLog(detected);
+
+    await sleep(3_000);
+    const result = await sendTuyaCommands(target.deviceId, [{ code: target.code, value: true }]);
+    addDeviceEventLog({
+      action: "enforce_on",
+      reason: "Lampu dinyalakan lagi oleh watchdog",
+      bookingId: target.booking.id,
+      fieldAlias: target.booking.fieldAlias || field?.alias || "",
+      fieldName: field?.name || "",
+      deviceId: target.deviceId,
+      code: target.code,
+      value: false,
+      result
+    });
+  }));
 }
 
 async function handleDeviceStatusEvent(event) {
