@@ -1,6 +1,6 @@
 # Dokumentasi Backend
 
-Backend aplikasi ini ada di `server.js`. Server memakai Node.js bawaan tanpa framework tambahan, jadi tidak perlu `npm install`.
+Backend aplikasi ini ada di `server.js`. Server memakai Node.js bawaan tanpa framework web tambahan, tetapi tetap perlu `npm install` untuk dependency Tuya Message Queue (`tuya-pulsar`).
 
 ## Ringkasan
 
@@ -21,7 +21,8 @@ Backend bertugas untuk:
 ## Menjalankan Server
 
 ```powershell
-node server.js
+npm install
+npm start
 ```
 
 Default URL:
@@ -47,6 +48,9 @@ APP_SESSION_SECRET=...
 TUYA_ENDPOINT=https://openapi-sg.iotbing.com
 TUYA_CLIENT_ID=...
 TUYA_CLIENT_SECRET=...
+TUYA_MQ_ENABLED=true
+TUYA_MQ_ENV=both
+TUYA_MQ_URL=wss://mqe-sg.iotbing.com:8285/
 TUYA_DEFAULT_DEVICE_ID=...
 TUYA_SWITCH_CODE=switch_1
 TUYA_BRIGHTNESS_CODE=bright_value_v2
@@ -63,6 +67,9 @@ Keterangan:
 | `TUYA_ENDPOINT` | Endpoint Tuya Cloud sesuai data center. |
 | `TUYA_CLIENT_ID` | Access ID dari Tuya IoT Project. |
 | `TUYA_CLIENT_SECRET` | Secret Tuya. Jangan dibagikan. |
+| `TUYA_MQ_ENABLED` | `true` untuk mendengarkan event status dari Tuya Message Queue. |
+| `TUYA_MQ_ENV` | `test`, `prod`, atau `both`. Lokal memakai `both` agar event test device dan production bisa diterima. |
+| `TUYA_MQ_URL` | Endpoint websocket Message Queue. Untuk Singapore: `wss://mqe-sg.iotbing.com:8285/`. |
 | `TUYA_DEFAULT_DEVICE_ID` | Device ID default jika `data/lights.json` masih placeholder. |
 | `TUYA_SWITCH_CODE` | DP code untuk saklar. Untuk device ini memakai `switch_1`. |
 | `TUYA_BRIGHTNESS_CODE` | DP code brightness, jika perangkat mendukung dimmer. |

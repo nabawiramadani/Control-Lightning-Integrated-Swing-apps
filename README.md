@@ -9,7 +9,6 @@ Fokus implementasi saat ini adalah simulasi backend untuk booking lapang. Target
 | Folder | Isi |
 | --- | --- |
 | `tuya light control simulasi/` | Prototype web backend untuk booking, schedule, dan kontrol lampu via Tuya Cloud. |
-| `Test Integration Tuya/` | Sample backend sederhana untuk eksplorasi endpoint Tuya OpenAPI. |
 | `Wiring Lightning Control/` | Gambar wiring prototype kontrol lampu. |
 | `Opsi Internet dilapangan/` | Referensi opsi koneksi internet di lokasi lapangan. |
 
