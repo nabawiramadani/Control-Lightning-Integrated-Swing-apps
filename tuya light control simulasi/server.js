@@ -38,6 +38,7 @@ let mqStatus = {
   connected: false,
   env: TUYA_MQ_ENV,
   url: TUYA_MQ_URL,
+  connections: {},
   lastMessageAt: "",
   lastError: ""
 };
@@ -446,7 +447,20 @@ function startTuyaMessageQueue() {
     return;
   }
 
-  const env = TUYA_MQ_ENV === "prod" ? TuyaWebsocket.env.PROD : TuyaWebsocket.env.TEST;
+  const envNames = TUYA_MQ_ENV === "both" ? ["test", "prod"] : [TUYA_MQ_ENV === "prod" ? "prod" : "test"];
+  for (const envName of envNames) {
+    startTuyaMessageQueueClient(TuyaWebsocket, envName);
+  }
+}
+
+function startTuyaMessageQueueClient(TuyaWebsocket, envName) {
+  const env = envName === "prod" ? TuyaWebsocket.env.PROD : TuyaWebsocket.env.TEST;
+  mqStatus.connections[envName] = {
+    connected: false,
+    lastMessageAt: "",
+    lastError: ""
+  };
+
   const client = new TuyaWebsocket({
     accessId: TUYA_MQ_ACCESS_ID,
     accessKey: TUYA_MQ_ACCESS_SECRET,
@@ -462,35 +476,46 @@ function startTuyaMessageQueue() {
   });
 
   client.open(() => {
+    mqStatus.connections[envName].connected = true;
+    mqStatus.connections[envName].lastError = "";
     mqStatus.connected = true;
     mqStatus.lastError = "";
-    console.log(`Tuya MQ connected (${TUYA_MQ_ENV})`);
+    console.log(`Tuya MQ connected (${envName})`);
   });
 
   client.reconnect(() => {
+    mqStatus.connections[envName].connected = true;
+    mqStatus.connections[envName].lastError = "";
     mqStatus.connected = true;
     mqStatus.lastError = "";
-    console.log(`Tuya MQ reconnected (${TUYA_MQ_ENV})`);
+    console.log(`Tuya MQ reconnected (${envName})`);
   });
 
   client.close(() => {
-    mqStatus.connected = false;
+    mqStatus.connections[envName].connected = false;
+    mqStatus.connected = Object.values(mqStatus.connections).some((connection) => connection.connected);
   });
 
   client.error((_ws, error) => {
-    mqStatus.connected = false;
-    mqStatus.lastError = error?.message || String(error);
-    console.error("Tuya MQ error:", mqStatus.lastError);
+    const message = error?.message || String(error);
+    mqStatus.connections[envName].connected = false;
+    mqStatus.connections[envName].lastError = message;
+    mqStatus.connected = Object.values(mqStatus.connections).some((connection) => connection.connected);
+    mqStatus.lastError = message;
+    console.error(`Tuya MQ error (${envName}):`, message);
   });
 
   client.message(async (_ws, message) => {
-    mqStatus.lastMessageAt = new Date().toISOString();
+    const receivedAt = new Date().toISOString();
+    mqStatus.connections[envName].lastMessageAt = receivedAt;
+    mqStatus.lastMessageAt = receivedAt;
     try {
       await handleTuyaMqMessage(message);
       if (message?.messageId) client.ackMessage(message.messageId);
     } catch (error) {
+      mqStatus.connections[envName].lastError = error.message;
       mqStatus.lastError = error.message;
-      console.error("Tuya MQ message error:", error.message);
+      console.error(`Tuya MQ message error (${envName}):`, error.message);
     }
   });
 
@@ -693,6 +718,7 @@ function publicMqStatus() {
     connected: mqStatus.connected,
     env: mqStatus.env,
     url: mqStatus.url.replace(/^wss:\/\/([^/:]+).*$/, "wss://$1/..."),
+    connections: mqStatus.connections,
     lastMessageAt: mqStatus.lastMessageAt,
     lastError: mqStatus.lastError
   };
