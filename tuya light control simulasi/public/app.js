@@ -84,10 +84,12 @@ async function loadDeviceEvents(showNew = true) {
 
   if (showNew && newEvents.length) {
     const latest = newEvents[0];
-    if (latest.action === "enforce_on") {
-      flashCloudStatus("Lampu fisik OFF, otomatis ON");
-    } else if (latest.action === "manual_off") {
-      flashCloudStatus("Lampu fisik OFF");
+    if (latest.action === "physical_switch_off_booking") {
+      flashCloudStatus("Saklar fisik OFF, ON lagi 3 detik");
+    } else if (latest.action === "enforce_on") {
+      flashCloudStatus("Lampu otomatis ON lagi");
+    } else if (latest.action === "physical_switch_off") {
+      flashCloudStatus("Saklar fisik OFF");
     }
   }
 }
@@ -206,14 +208,17 @@ function renderDeviceEvents() {
 
   eventList.innerHTML = state.events.slice(0, 6).map((event) => {
     const isEnforced = event.action === "enforce_on";
+    const isPending = event.action === "physical_switch_off_booking";
     const title = isEnforced
-      ? "Lampu fisik dimatikan, otomatis ON lagi"
-      : "Lampu fisik dimatikan";
+      ? "Lampu otomatis ON lagi"
+      : isPending
+        ? "Saklar fisik dimatikan saat booking"
+        : "Saklar fisik dimatikan";
     const field = event.fieldName || event.fieldAlias || `${event.deviceId} ${event.code}`;
-    const detail = isEnforced ? "Booking masih aktif" : (event.reason || "Tidak ada booking aktif");
+    const detail = event.reason || (isEnforced ? "Booking masih aktif" : "Tidak ada booking aktif");
 
     return `
-      <div class="event-item ${isEnforced ? "critical" : ""}">
+      <div class="event-item ${isEnforced || isPending ? "critical" : ""}">
         <div>
           <strong>${escapeHtml(title)}</strong>
           <small>${escapeHtml(field)} - ${escapeHtml(detail)}</small>

@@ -439,7 +439,7 @@ async function handleDeviceStatusEvent(event) {
 
   if (!activeBooking) {
     const ignored = {
-      action: "manual_off",
+      action: "physical_switch_off",
       reason: "Tidak ada booking aktif",
       deviceId,
       code,
@@ -451,10 +451,23 @@ async function handleDeviceStatusEvent(event) {
     return ignored;
   }
 
+  const detected = {
+    action: "physical_switch_off_booking",
+    reason: "Booking masih aktif, lampu akan ON lagi dalam 3 detik",
+    bookingId: activeBooking.id,
+    fieldAlias: activeBooking.fieldAlias || "",
+    fieldName: field?.name || "",
+    deviceId,
+    code,
+    value
+  };
+  addDeviceEventLog(detected);
+
+  await sleep(3_000);
   const result = await sendTuyaCommands(deviceId, [{ code, value: true }]);
   const enforced = {
     action: "enforce_on",
-    reason: "Booking masih aktif",
+    reason: "Lampu dinyalakan lagi setelah saklar fisik OFF",
     bookingId: activeBooking.id,
     fieldAlias: activeBooking.fieldAlias || "",
     fieldName: field?.name || "",
@@ -465,6 +478,10 @@ async function handleDeviceStatusEvent(event) {
   };
   addDeviceEventLog(enforced);
   return enforced;
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 function addDeviceEventLog(event) {
