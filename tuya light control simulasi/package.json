@@ -1,5 +1,5 @@
 {
-  "name": "tuya-light-control",
+  "name": "openbeken-mqtt-light-control",
   "version": "1.0.0",
   "private": true,
   "type": "module",
@@ -7,7 +7,7 @@
     "start": "node server.js"
   },
   "dependencies": {
-    "tuya-pulsar": "0.0.3"
+    "mqtt": "^5.10.3"
   },
   "engines": {
     "node": ">=18"

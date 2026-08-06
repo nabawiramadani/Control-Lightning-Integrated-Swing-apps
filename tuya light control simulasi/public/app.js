@@ -1,4 +1,11 @@
 const dayNames = ["Min", "Sen", "Sel", "Rab", "Kam", "Jum", "Sab"];
+const openBekenMqttDefaults = {
+  brokerUrl: "ws://18.140.238.97:8083/mqtt",
+  username: "",
+  password: "",
+  baseTopic: "obk53C95DD4",
+  channel: "1"
+};
 const state = {
   lights: [],
   devices: [],
@@ -8,10 +15,20 @@ const state = {
   seenEventIds: new Set(),
   switchCode: "switch_led",
   brightnessCode: "bright_value_v2",
-  supportsBrightness: false
+  supportsBrightness: false,
+  mqtt: {
+    config: null,
+    client: null,
+    status: "Disconnected",
+    connected: false,
+    connecting: false,
+    initialized: false,
+    connectTimer: null,
+    lastRelayValue: null
+  }
 };
 
-const cloudStatus = document.querySelector("#cloudStatus");
+const brokerStatus = document.querySelector("#brokerStatus");
 const deviceGrid = document.querySelector("#deviceGrid");
 const scheduleDevice = document.querySelector("#scheduleDevice");
 const scheduleForm = document.querySelector("#scheduleForm");
@@ -35,6 +52,7 @@ async function boot() {
   renderDays();
   setDefaultBookingDate();
   await loadConfig();
+  connectMqttOnce();
   await Promise.all([refreshStatus(), loadSchedules(), loadBookings(), loadDeviceEvents(false)]);
   setInterval(() => loadDeviceEvents(true).catch(() => {}), 4_000);
 }
@@ -45,8 +63,8 @@ async function loadConfig() {
   state.switchCode = config.switchCode || "switch_led";
   state.brightnessCode = config.brightnessCode || "bright_value_v2";
   state.supportsBrightness = Boolean(config.supportsBrightness);
-  cloudStatus.textContent = config.configured ? "Cloud siap" : ".env kosong";
-  cloudStatus.className = `status-pill ${config.configured ? "ready" : "missing"}`;
+  state.mqtt.config = normalizeMqttConfig(config.webMqtt);
+  setMqttStatus("Disconnected");
 
   const options = state.lights.map((light) => (
     `<option value="${escapeHtml(optionValue(light))}">${escapeHtml(light.name)}</option>`
@@ -59,6 +77,7 @@ async function refreshStatus() {
   deviceGrid.innerHTML = `<div class="empty">Memuat status lampu...</div>`;
   const data = await api("/api/status").catch((error) => ({ error: error.message, devices: [] }));
   state.devices = data.devices || [];
+  applyMqttRelayStatus();
   renderDevices(data.error);
 }
 
@@ -85,11 +104,11 @@ async function loadDeviceEvents(showNew = true) {
   if (showNew && newEvents.length) {
     const latest = newEvents[0];
     if (latest.action === "physical_switch_off_booking") {
-      flashCloudStatus("Saklar fisik OFF, ON lagi 3 detik");
+      flashBrokerStatus("Saklar fisik OFF, ON lagi 3 detik");
     } else if (latest.action === "enforce_on") {
-      flashCloudStatus("Lampu otomatis ON lagi");
+      flashBrokerStatus("Lampu otomatis ON lagi");
     } else if (latest.action === "physical_switch_off") {
-      flashCloudStatus("Saklar fisik OFF");
+      flashBrokerStatus("Saklar fisik OFF");
     }
   }
 }
@@ -269,6 +288,11 @@ async function addBooking(event) {
 }
 
 async function toggleLight(deviceId, on, code = state.switchCode) {
+  if (shouldUseWebMqtt(deviceId, code)) {
+    publishMqttRelay(on, code);
+    return;
+  }
+
   await api(`/api/lights/${encodeURIComponent(deviceId)}/toggle`, {
     method: "POST",
     body: JSON.stringify({ on, code })
@@ -312,6 +336,233 @@ function readStatus(device, code) {
   return device.status.find((item) => item.code === code)?.value;
 }
 
+function normalizeMqttConfig(config = {}) {
+  const baseTopic = openBekenMqttDefaults.baseTopic;
+  const channel = openBekenMqttDefaults.channel;
+  return {
+    enabled: config.enabled !== false,
+    brokerUrl: openBekenMqttDefaults.brokerUrl,
+    username: openBekenMqttDefaults.username,
+    password: openBekenMqttDefaults.password,
+    baseTopic,
+    channel,
+    controlTopic: config.controlTopic || `${baseTopic}/${channel}/set`,
+    statusTopic: config.statusTopic || `${baseTopic}/${channel}/get`,
+    debugTopic: config.debugTopic || `${baseTopic}/#`,
+    controlTopicTemplate: config.controlTopicTemplate || `${baseTopic}/{channel}/set`,
+    statusTopicTemplate: config.statusTopicTemplate || `${baseTopic}/{channel}/get`,
+    clientIdPrefix: config.clientIdPrefix || "web_iot_",
+    clean: config.clean !== false,
+    reconnectPeriod: Number(config.reconnectPeriod || 3000),
+    qos: Number(config.qos || 0),
+    retain: Boolean(config.retain),
+    payloadOn: config.payloadOn || "1",
+    payloadOff: config.payloadOff || "0"
+  };
+}
+
+function connectMqttOnce() {
+  const config = state.mqtt.config;
+  if (!config?.enabled || state.mqtt.initialized) return;
+
+  state.mqtt.initialized = true;
+
+  if (typeof window === "undefined") return;
+  if (!window.mqtt?.connect) {
+    console.error("[MQTT] mqtt.js belum ter-load");
+    setMqttStatus("Error");
+    return;
+  }
+
+  const clientId = `${config.clientIdPrefix}${randomClientSuffix()}`;
+  setMqttStatus("Connecting");
+  console.log("[MQTT] connecting", {
+    brokerUrl: config.brokerUrl,
+    clientId,
+    clean: config.clean,
+    reconnectPeriod: config.reconnectPeriod,
+    qos: config.qos
+  });
+
+  state.mqtt.connectTimer = setTimeout(() => {
+    if (state.mqtt.connected) return;
+    setMqttStatus("Error MQTT 8083");
+    console.error("[MQTT] connect timeout. Pastikan EMQX WebSocket listener aktif di ws://18.140.238.97:8083/mqtt dan security group/firewall membuka port 8083.");
+  }, 8_000);
+
+  const client = window.mqtt.connect(config.brokerUrl, {
+    clientId,
+    username: config.username,
+    password: config.password,
+    clean: config.clean,
+    reconnectPeriod: config.reconnectPeriod
+  });
+  state.mqtt.client = client;
+
+  client.on("connect", () => {
+    state.mqtt.connected = true;
+    state.mqtt.connecting = false;
+    clearTimeout(state.mqtt.connectTimer);
+    setMqttStatus("Connected");
+    console.log("[MQTT] connected");
+    subscribeMqttTopics();
+  });
+
+  client.on("reconnect", () => {
+    state.mqtt.connected = false;
+    state.mqtt.connecting = true;
+    setMqttStatus("Connecting");
+    console.log("[MQTT] reconnecting");
+  });
+
+  client.on("close", () => {
+    state.mqtt.connected = false;
+    state.mqtt.connecting = false;
+    if (state.mqtt.status !== "Error MQTT 8083") setMqttStatus("Disconnected");
+    console.log("[MQTT] disconnected");
+  });
+
+  client.on("offline", () => {
+    state.mqtt.connected = false;
+    setMqttStatus("Disconnected");
+    console.log("[MQTT] offline");
+  });
+
+  client.on("error", (error) => {
+    clearTimeout(state.mqtt.connectTimer);
+    setMqttStatus("Error");
+    console.error("[MQTT] error", error);
+  });
+
+  client.on("message", handleMqttMessage);
+
+  window.addEventListener("beforeunload", cleanupMqtt);
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") console.log("[MQTT] page hidden, connection kept for reconnect support");
+  });
+}
+
+function subscribeMqttTopics() {
+  const client = state.mqtt.client;
+  const config = state.mqtt.config;
+  if (!client || !state.mqtt.connected || !config) return;
+
+  const topics = [config.statusTopic, config.debugTopic];
+  client.subscribe(topics, { qos: config.qos }, (error, granted) => {
+    if (error) {
+      setMqttStatus("Error");
+      console.error("[MQTT] subscribe error", error);
+      return;
+    }
+    console.log("[MQTT] subscribed", granted);
+  });
+}
+
+function publishMqttRelay(on, channel = state.mqtt.config?.channel) {
+  const client = state.mqtt.client;
+  const config = state.mqtt.config;
+  if (!client || !state.mqtt.connected || !config) {
+    console.warn("[MQTT] publish dibatalkan, broker belum connected");
+    flashBrokerStatus("MQTT belum connected");
+    renderDevices();
+    return;
+  }
+
+  const payload = on ? config.payloadOn : config.payloadOff;
+  const topic = mqttTopicForChannel(config.controlTopicTemplate, channel);
+  client.publish(topic, payload, { qos: config.qos, retain: config.retain }, (error) => {
+    if (error) {
+      setMqttStatus("Error");
+      console.error("[MQTT] publish error", error);
+      flashBrokerStatus("MQTT publish gagal");
+      return;
+    }
+    console.log("[MQTT] publish", { topic, payload, qos: config.qos, retain: config.retain });
+  });
+}
+
+function handleMqttMessage(topic, payloadBuffer) {
+  const payload = payloadBuffer.toString();
+  console.log("[MQTT] message", { topic, payload });
+
+  const channel = parseMqttChannelFromTopic(topic);
+  if (!channel) return;
+
+  const relayValue = parseRelayPayload(payload);
+  if (relayValue === null) {
+    console.warn("[MQTT] payload status tidak dikenal", payload);
+    return;
+  }
+
+  state.mqtt.lastRelayValue = { channel, value: relayValue };
+  applyMqttRelayStatus(channel, relayValue);
+  renderDevices();
+}
+
+function parseRelayPayload(payload) {
+  const value = String(payload).trim().toLowerCase();
+  if (["1", "on", "true"].includes(value)) return true;
+  if (["0", "off", "false"].includes(value)) return false;
+  return null;
+}
+
+function applyMqttRelayStatus(channel = state.mqtt.lastRelayValue?.channel, relayValue = state.mqtt.lastRelayValue?.value) {
+  const config = state.mqtt.config;
+  if (!config || channel === undefined || relayValue === undefined || relayValue === null) return;
+
+  state.devices = state.devices.map((device) => {
+    if (!shouldUseWebMqtt(device.id, device.code) || String(device.code) !== String(channel)) return device;
+    const code = device.code || state.switchCode;
+    const status = (device.status || []).filter((item) => item.code !== code);
+    status.push({ code, value: relayValue });
+    return { ...device, online: state.mqtt.connected, status };
+  });
+}
+
+function shouldUseWebMqtt(deviceId, code = state.switchCode) {
+  const config = state.mqtt.config;
+  if (!config?.enabled) return false;
+  return String(deviceId) === config.baseTopic && /^\d+$/.test(String(code || state.switchCode));
+}
+
+function mqttTopicForChannel(template, channel) {
+  return template.replaceAll("{channel}", encodeURIComponent(String(channel)));
+}
+
+function parseMqttChannelFromTopic(topic) {
+  const config = state.mqtt.config;
+  if (!config) return "";
+  const prefix = `${config.baseTopic}/`;
+  const suffix = "/get";
+  if (!topic.startsWith(prefix) || !topic.endsWith(suffix)) return "";
+  return topic.slice(prefix.length, -suffix.length);
+}
+
+function setMqttStatus(status) {
+  state.mqtt.status = status;
+  brokerStatus.textContent = status;
+  brokerStatus.className = `status-pill ${status === "Connected" ? "ready" : status === "Connecting" ? "" : "missing"}`;
+}
+
+function cleanupMqtt() {
+  const client = state.mqtt.client;
+  if (!client) return;
+  console.log("[MQTT] cleanup listeners and disconnect");
+  client.removeListener("message", handleMqttMessage);
+  client.end(true);
+  clearTimeout(state.mqtt.connectTimer);
+  state.mqtt.client = null;
+  state.mqtt.initialized = false;
+  state.mqtt.connected = false;
+}
+
+function randomClientSuffix() {
+  if (window.crypto?.randomUUID) {
+    return window.crypto.randomUUID().replaceAll("-", "");
+  }
+  return `${Date.now()}_${Math.random().toString(16).slice(2)}`;
+}
+
 function optionValue(light) {
   return `${light.id}||${light.code || state.switchCode}`;
 }
@@ -326,14 +577,14 @@ function findLight(deviceId, code = state.switchCode) {
     || state.lights.find((item) => item.id === deviceId);
 }
 
-function flashCloudStatus(message) {
-  const originalText = cloudStatus.textContent;
-  const originalClass = cloudStatus.className;
-  cloudStatus.textContent = message;
-  cloudStatus.className = "status-pill alert";
+function flashBrokerStatus(message) {
+  const originalText = brokerStatus.textContent;
+  const originalClass = brokerStatus.className;
+  brokerStatus.textContent = message;
+  brokerStatus.className = "status-pill alert";
   setTimeout(() => {
-    cloudStatus.textContent = originalText;
-    cloudStatus.className = originalClass;
+    brokerStatus.textContent = originalText;
+    brokerStatus.className = originalClass;
   }, 3500);
 }
 

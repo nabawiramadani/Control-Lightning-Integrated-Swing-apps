@@ -14,7 +14,7 @@ const PORT = Number(process.env.PORT || 4177);
 const TUYA_ENDPOINT = (process.env.TUYA_ENDPOINT || "https://openapi.tuyaus.com").replace(/\/$/, "");
 const TUYA_CLIENT_ID = process.env.TUYA_CLIENT_ID || "";
 const TUYA_CLIENT_SECRET = process.env.TUYA_CLIENT_SECRET || "";
-const TUYA_LIGHTS_FILE = resolveAppPath(process.env.TUYA_LIGHTS_FILE || "./data/lights.json");
+const TUYA_LIGHTS_FILE = resolveAppPath(process.env.LIGHTS_FILE || process.env.TUYA_LIGHTS_FILE || "./data/lights.json");
 const SCHEDULES_FILE = path.join(__dirname, "data", "schedules.json");
 const BOOKINGS_FILE = path.join(__dirname, "data", "bookings.json");
 const SWITCH_CODE = process.env.TUYA_SWITCH_CODE || "switch_led";
@@ -27,6 +27,23 @@ const TUYA_MQ_ACCESS_ID = process.env.TUYA_MQ_ACCESS_ID || TUYA_CLIENT_ID;
 const TUYA_MQ_ACCESS_SECRET = process.env.TUYA_MQ_ACCESS_SECRET || TUYA_CLIENT_SECRET;
 const TUYA_MQ_URL = process.env.TUYA_MQ_URL || "wss://mqe-sg.iotbing.com:8285/";
 const TUYA_MQ_ENV = (process.env.TUYA_MQ_ENV || "test").toLowerCase();
+const DEVICE_PROVIDER = (process.env.DEVICE_PROVIDER || "mqtt").toLowerCase();
+const MQTT_ENABLED = DEVICE_PROVIDER === "mqtt" || process.env.MQTT_ENABLED === "true";
+const MQTT_BROKER_URL = process.env.MQTT_BROKER_URL || "mqtt://127.0.0.1:1883";
+const MQTT_USERNAME = process.env.MQTT_USERNAME || "";
+const MQTT_PASSWORD = process.env.MQTT_PASSWORD || "";
+const MQTT_CLIENT_ID = process.env.MQTT_CLIENT_ID || `swing-light-backend-${crypto.randomUUID()}`;
+const MQTT_COMMAND_TOPIC_TEMPLATE = process.env.MQTT_COMMAND_TOPIC_TEMPLATE || "swing/{deviceId}/{code}/set";
+const MQTT_STATUS_TOPIC_TEMPLATE = process.env.MQTT_STATUS_TOPIC_TEMPLATE || "swing/{deviceId}/{code}/state";
+const MQTT_STATUS_SUBSCRIBE_TOPIC = process.env.MQTT_STATUS_SUBSCRIBE_TOPIC || MQTT_STATUS_TOPIC_TEMPLATE.replaceAll("{deviceId}", "+").replaceAll("{code}", "+");
+const MQTT_PAYLOAD_ON = process.env.MQTT_PAYLOAD_ON || "ON";
+const MQTT_PAYLOAD_OFF = process.env.MQTT_PAYLOAD_OFF || "OFF";
+const MQTT_JSON_PAYLOAD = process.env.MQTT_JSON_PAYLOAD === "true";
+const WEB_MQTT_BROKER_URL = process.env.WEB_MQTT_BROKER_URL || "ws://18.140.238.97:8083/mqtt";
+const WEB_MQTT_BASE_TOPIC = process.env.WEB_MQTT_BASE_TOPIC || "obk53C95DD4";
+const WEB_MQTT_CHANNEL = process.env.WEB_MQTT_CHANNEL || "1";
+const WEB_MQTT_USERNAME = process.env.WEB_MQTT_USERNAME || "";
+const WEB_MQTT_PASSWORD = process.env.WEB_MQTT_PASSWORD || "";
 const SESSION_COOKIE = "tuya_light_session";
 const SESSION_TTL_MS = 24 * 60 * 60 * 1000;
 
@@ -42,6 +59,16 @@ let mqStatus = {
   lastMessageAt: "",
   lastError: ""
 };
+let mqttClient = null;
+let mqttStatus = {
+  enabled: MQTT_ENABLED,
+  connected: false,
+  brokerUrl: MQTT_BROKER_URL,
+  subscribeTopic: MQTT_STATUS_SUBSCRIBE_TOPIC,
+  lastMessageAt: "",
+  lastError: ""
+};
+let mqttDeviceStatus = new Map();
 
 const server = http.createServer(async (req, res) => {
   try {
@@ -69,10 +96,13 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(PORT, () => {
-  console.log(`Tuya Light Control running at http://localhost:${PORT}`);
+  console.log(`Light Control running at http://localhost:${PORT} (${DEVICE_PROVIDER})`);
 });
 
-startTuyaMessageQueue();
+if (DEVICE_PROVIDER === "tuya") {
+  startTuyaMessageQueue();
+}
+startMqttBridge();
 
 setInterval(() => {
   runAutomation().catch((error) => {
@@ -169,7 +199,7 @@ async function handleApi(req, res, url) {
   if (req.method === "POST" && fieldToggleMatch) {
     const field = await findFieldByAlias(fieldToggleMatch[1]);
     const body = await readBody(req);
-    const result = await sendTuyaCommands(field.id, [{ code: field.code || SWITCH_CODE, value: Boolean(body.on) }]);
+    const result = await sendDeviceCommands(field.id, [{ code: field.code || SWITCH_CODE, value: Boolean(body.on) }]);
     sendJson(res, 200, { ok: true, field: publicField(field), result });
     return;
   }
@@ -222,8 +252,10 @@ async function handleApi(req, res, url) {
     const lights = await readLights();
     sendJson(res, 200, {
       ok: true,
-      configured: Boolean(TUYA_CLIENT_ID && TUYA_CLIENT_SECRET),
-      endpoint: TUYA_ENDPOINT,
+      provider: "mqtt",
+      configured: true,
+      mqtt: publicMqttStatus(),
+      webMqtt: publicWebMqttConfig(),
       switchCode: SWITCH_CODE,
       brightnessCode: BRIGHTNESS_CODE,
       supportsBrightness: Boolean(process.env.TUYA_ENABLE_BRIGHTNESS === "true"),
@@ -236,8 +268,8 @@ async function handleApi(req, res, url) {
     const lights = await readLights();
     const statuses = await Promise.all(lights.map(async (light) => {
       try {
-        const status = await tuyaRequest("GET", `/v1.0/iot-03/devices/${light.id}/status`);
-        return { ...light, online: true, status: status.result || [] };
+        const status = await getDeviceStatus(light.id);
+        return { ...light, online: status.length > 0, status };
       } catch (error) {
         return { ...light, online: false, error: error.message, status: [] };
       }
@@ -261,7 +293,7 @@ async function handleApi(req, res, url) {
       commands = Array.isArray(body.commands) ? body.commands : [{ code: body.code, value: body.value }];
     }
 
-    const result = await sendTuyaCommands(deviceId, commands);
+    const result = await sendDeviceCommands(deviceId, commands);
     sendJson(res, 200, { ok: true, result });
     return;
   }
@@ -318,12 +350,20 @@ async function handleApi(req, res, url) {
   sendJson(res, 404, { ok: false, error: "Route tidak ditemukan" });
 }
 
-async function sendTuyaCommands(deviceId, commands) {
+async function sendDeviceCommands(deviceId, commands) {
   if (!deviceId) throw new Error("Device ID kosong");
   if (!commands?.length || commands.some((command) => !command.code)) {
     throw new Error("Command tidak valid");
   }
 
+  if (DEVICE_PROVIDER === "mqtt") {
+    return sendMqttCommands(deviceId, commands);
+  }
+
+  return sendTuyaCommands(deviceId, commands);
+}
+
+async function sendTuyaCommands(deviceId, commands) {
   return tuyaRequest("POST", `/v1.0/iot-03/devices/${deviceId}/commands`, { commands });
 }
 
@@ -392,7 +432,7 @@ async function runDueSchedules(now, hhmm) {
 
   await Promise.allSettled(due.map((item) => {
     const commands = [{ code: item.code || SWITCH_CODE, value: item.action === "on" }];
-    return sendTuyaCommands(item.deviceId, commands);
+    return sendDeviceCommands(item.deviceId, commands);
   }));
 }
 
@@ -415,7 +455,7 @@ async function runBookingTransitions(now) {
 
   const results = await Promise.allSettled(actions.map((action) => {
     const commands = [{ code: action.booking.code || SWITCH_CODE, value: action.on }];
-    return sendTuyaCommands(action.booking.deviceId, commands);
+    return sendDeviceCommands(action.booking.deviceId, commands);
   }));
 
   results.forEach((result, index) => {
@@ -522,6 +562,174 @@ function startTuyaMessageQueueClient(TuyaWebsocket, envName) {
   client.start();
 }
 
+function startMqttBridge() {
+  if (!MQTT_ENABLED) return;
+
+  let mqtt;
+  try {
+    mqtt = require("mqtt");
+  } catch (error) {
+    mqttStatus.lastError = `Package mqtt belum terpasang: ${error.message}`;
+    console.warn("MQTT disabled:", mqttStatus.lastError);
+    return;
+  }
+
+  mqttClient = mqtt.connect(MQTT_BROKER_URL, {
+    clientId: MQTT_CLIENT_ID,
+    username: MQTT_USERNAME || undefined,
+    password: MQTT_PASSWORD || undefined,
+    reconnectPeriod: 2_000,
+    connectTimeout: 10_000
+  });
+
+  mqttClient.on("connect", () => {
+    mqttStatus.connected = true;
+    mqttStatus.lastError = "";
+    mqttClient.subscribe(MQTT_STATUS_SUBSCRIBE_TOPIC, (error) => {
+      if (error) {
+        mqttStatus.lastError = error.message;
+        console.error("MQTT subscribe error:", error.message);
+        return;
+      }
+      console.log(`MQTT connected. Subscribed to ${MQTT_STATUS_SUBSCRIBE_TOPIC}`);
+    });
+  });
+
+  mqttClient.on("reconnect", () => {
+    mqttStatus.connected = false;
+  });
+
+  mqttClient.on("close", () => {
+    mqttStatus.connected = false;
+  });
+
+  mqttClient.on("error", (error) => {
+    mqttStatus.connected = false;
+    mqttStatus.lastError = error.message;
+    console.error("MQTT error:", error.message);
+  });
+
+  mqttClient.on("message", async (topic, payload) => {
+    mqttStatus.lastMessageAt = new Date().toISOString();
+    try {
+      const events = parseMqttStatusEvents(topic, payload.toString());
+      for (const event of events) {
+        await handleDeviceStatusEvent(event);
+      }
+    } catch (error) {
+      mqttStatus.lastError = error.message;
+      console.error("MQTT message error:", error.message);
+    }
+  });
+}
+
+async function sendMqttCommands(deviceId, commands) {
+  if (!mqttClient || !mqttStatus.connected) {
+    throw new Error("MQTT broker belum connected");
+  }
+
+  const published = [];
+  for (const command of commands) {
+    const topic = renderMqttTopic(MQTT_COMMAND_TOPIC_TEMPLATE, deviceId, command.code);
+    const payload = buildMqttCommandPayload(deviceId, command);
+    await mqttPublish(topic, payload);
+    setMqttCachedStatus(deviceId, command.code, Boolean(command.value), true);
+    published.push({ topic, payload: maskMqttPayload(payload), code: command.code, value: Boolean(command.value) });
+  }
+
+  return { provider: "mqtt", published };
+}
+
+function mqttPublish(topic, payload) {
+  return new Promise((resolve, reject) => {
+    mqttClient.publish(topic, payload, { qos: 1, retain: false }, (error) => {
+      if (error) reject(error);
+      else resolve();
+    });
+  });
+}
+
+function buildMqttCommandPayload(deviceId, command) {
+  const value = Boolean(command.value);
+  if (MQTT_JSON_PAYLOAD) {
+    return JSON.stringify({ deviceId, code: command.code, value });
+  }
+  return value ? MQTT_PAYLOAD_ON : MQTT_PAYLOAD_OFF;
+}
+
+function parseMqttStatusEvents(topic, payloadText) {
+  const parsed = parseEventData(payloadText);
+  const topicParts = parseMqttStatusTopic(topic);
+
+  if (parsed && typeof parsed === "object") {
+    return normalizeDeviceStatusEvents({
+      ...parsed,
+      deviceId: parsed.deviceId || parsed.devId || topicParts.deviceId,
+      code: parsed.code || parsed.dpCode || topicParts.code,
+      value: parsed.value ?? parsed.state ?? parsed.on
+    });
+  }
+
+  if (!topicParts.deviceId || !topicParts.code) return [];
+  return [{
+    deviceId: topicParts.deviceId,
+    code: topicParts.code,
+    value: parseMqttSwitchValue(payloadText)
+  }];
+}
+
+function parseMqttStatusTopic(topic) {
+  const matcher = mqttTopicTemplateToRegex(MQTT_STATUS_TOPIC_TEMPLATE);
+  const match = topic.match(matcher);
+  if (!match?.groups) return { deviceId: "", code: "" };
+  return {
+    deviceId: match.groups.deviceId || "",
+    code: normalizeStatusCode(match.groups.code || "")
+  };
+}
+
+function mqttTopicTemplateToRegex(template) {
+  const escaped = template
+    .split("/")
+    .map((part) => {
+      if (part === "{deviceId}") return "(?<deviceId>[^/]+)";
+      if (part === "{code}") return "(?<code>[^/]+)";
+      return part.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    })
+    .join("/");
+  return new RegExp(`^${escaped}$`);
+}
+
+function parseMqttSwitchValue(value) {
+  const normalized = String(value).trim().toLowerCase();
+  if (["1", "on", "true", "yes"].includes(normalized)) return true;
+  if (["0", "off", "false", "no"].includes(normalized)) return false;
+  return value;
+}
+
+function renderMqttTopic(template, deviceId, code) {
+  return template
+    .replaceAll("{deviceId}", encodeURIComponent(deviceId))
+    .replaceAll("{code}", encodeURIComponent(code));
+}
+
+function mqttStatusKey(deviceId, code) {
+  return `${deviceId}::${code || SWITCH_CODE}`;
+}
+
+function setMqttCachedStatus(deviceId, code, value, online = true) {
+  mqttDeviceStatus.set(mqttStatusKey(deviceId, code), {
+    code: code || SWITCH_CODE,
+    value,
+    online,
+    updatedAt: new Date().toISOString()
+  });
+}
+
+function maskMqttPayload(payload) {
+  return typeof payload === "string" && payload.length > 120 ? `${payload.slice(0, 120)}...` : payload;
+}
+
 async function handleTuyaMqMessage(message) {
   const candidates = [
     message?.payload?.data,
@@ -563,6 +771,10 @@ async function handleDeviceStatusEvent(event) {
 
   if (!deviceId || !code) {
     throw new Error("Event perlu deviceId dan code");
+  }
+
+  if (DEVICE_PROVIDER === "mqtt") {
+    setMqttCachedStatus(deviceId, code, value, true);
   }
 
   const field = await findFieldByDeviceAndCode(deviceId, code).catch(() => null);
@@ -618,7 +830,7 @@ async function handleDeviceStatusEvent(event) {
   addDeviceEventLog(detected);
 
   await sleep(3_000);
-  const result = await sendTuyaCommands(deviceId, [{ code, value: true }]);
+  const result = await sendDeviceCommands(deviceId, [{ code, value: true }]);
   const enforced = {
     action: "enforce_on",
     reason: "Lampu dinyalakan lagi setelah saklar fisik OFF",
@@ -724,9 +936,56 @@ function publicMqStatus() {
   };
 }
 
+function publicMqttStatus() {
+  return {
+    enabled: mqttStatus.enabled,
+    connected: mqttStatus.connected,
+    brokerUrl: mqttStatus.brokerUrl.replace(/\/\/([^:@/]+):([^@/]+)@/, "//***:***@"),
+    subscribeTopic: mqttStatus.subscribeTopic,
+    lastMessageAt: mqttStatus.lastMessageAt,
+    lastError: mqttStatus.lastError
+  };
+}
+
+function publicWebMqttConfig() {
+  return {
+    enabled: true,
+    brokerUrl: WEB_MQTT_BROKER_URL,
+    username: WEB_MQTT_USERNAME,
+    password: WEB_MQTT_PASSWORD,
+    baseTopic: WEB_MQTT_BASE_TOPIC,
+    channel: WEB_MQTT_CHANNEL,
+    controlTopic: `${WEB_MQTT_BASE_TOPIC}/${WEB_MQTT_CHANNEL}/set`,
+    statusTopic: `${WEB_MQTT_BASE_TOPIC}/${WEB_MQTT_CHANNEL}/get`,
+    debugTopic: `${WEB_MQTT_BASE_TOPIC}/#`,
+    controlTopicTemplate: `${WEB_MQTT_BASE_TOPIC}/{channel}/set`,
+    statusTopicTemplate: `${WEB_MQTT_BASE_TOPIC}/{channel}/get`,
+    clientIdPrefix: "web_iot_",
+    clean: true,
+    reconnectPeriod: 3_000,
+    qos: 0,
+    retain: false,
+    payloadOn: "1",
+    payloadOff: "0"
+  };
+}
+
 async function getDeviceStatus(deviceId) {
+  if (DEVICE_PROVIDER === "mqtt") {
+    return getMqttDeviceStatus(deviceId);
+  }
+
   const status = await tuyaRequest("GET", `/v1.0/iot-03/devices/${deviceId}/status`);
   return status.result || [];
+}
+
+async function getMqttDeviceStatus(deviceId) {
+  const fields = await readLights();
+  const codes = [...new Set(fields.filter((field) => field.id === deviceId).map((field) => field.code || SWITCH_CODE))];
+  return codes
+    .map((code) => mqttDeviceStatus.get(mqttStatusKey(deviceId, code)))
+    .filter(Boolean)
+    .map((status) => ({ code: status.code, value: status.value }));
 }
 
 function normalizeSchedule(body) {
